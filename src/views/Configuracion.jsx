@@ -23,6 +23,7 @@ export default function Configuracion({ isAdmin, canEdit, me, live, toast }) {
   const { rows: obras } = useTable('sgo_obras')
   const cfg = rows[0]
   const [res, setRes] = useState({})
+  const [prev, setPrev] = useState(null) // vista previa de una importación pendiente de confirmar
   if (!cfg) return <p className="text-sm text-slate-400">Cargando…</p>
   const year = String(new Date().getFullYear())
 
@@ -48,9 +49,18 @@ export default function Configuracion({ isAdmin, canEdit, me, live, toast }) {
     setRes(r => ({ ...r, [k]: { text: 'Procesando…' } }))
     try {
       const rows = (await readXlsxFile(f)).slice(1) // se omite la fila de encabezado
+      if (IMPORTS[k].prepare) { setPrev({ k, ...(await IMPORTS[k].prepare(rows, ctx)) }); setRes(r => ({ ...r, [k]: null })); return }
       const text = await IMPORTS[k].run(rows, ctx)
       setRes(r => ({ ...r, [k]: { text } })); toast('Importación terminada')
     } catch (err) { setRes(r => ({ ...r, [k]: { text: 'No se pudo importar: ' + err.message, err: true } })) }
+  }
+
+  const confirmar = async () => {
+    const k = prev.k
+    setRes(r => ({ ...r, [k]: { text: 'Importando…' } }))
+    try { const text = await prev.commit(); setRes(r => ({ ...r, [k]: { text } })); toast('Importación terminada') }
+    catch (err) { setRes(r => ({ ...r, [k]: { text: 'No se pudo importar: ' + err.message, err: true } })) }
+    setPrev(null)
   }
 
   return (
@@ -112,6 +122,14 @@ export default function Configuracion({ isAdmin, canEdit, me, live, toast }) {
               <a href={'/plantillas/' + T.file} download className="btn flex items-center gap-1.5 border border-slate-200 hover:bg-slate-50"><Download size={14} />Plantilla</a>
               {canEdit && <label className="btn btn-dark flex cursor-pointer items-center gap-1.5"><Upload size={14} />Subir Excel<input type="file" accept=".xlsx" className="hidden" onChange={e => subir(k, e)} /></label>}
             </div>
+            {prev?.k === k && (
+              <div className="mt-3 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs">
+                <p className="font-semibold text-slate-700">Vista previa: todavía no se guardó nada</p>
+                <ul className="list-inside list-disc text-slate-600">{prev.resumen.map((t, i) => <li key={i}>{t}</li>)}</ul>
+                {prev.avisos.length > 0 && <div className="rounded-md bg-amber-50 p-2 text-amber-800"><p className="font-medium">Revisa estos avisos:</p><ul className="list-inside list-disc">{prev.avisos.map((t, i) => <li key={i}>{t}</li>)}</ul></div>}
+                <div className="flex justify-end gap-2"><button className="btn hover:bg-slate-200" onClick={() => setPrev(null)}>Cancelar</button><button className="btn btn-dark" onClick={confirmar}>Confirmar importación</button></div>
+              </div>
+            )}
             {res[k] && <p className={'mt-3 rounded-lg p-2.5 text-xs ' + (res[k].err ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700')}>{res[k].text}</p>}
           </div>
         ))}

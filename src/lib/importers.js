@@ -9,6 +9,11 @@ const coord = v => { const n = typeof v === 'number' ? v : Number(String(v ?? ''
 const pct = v => Math.min(100, Math.max(0, Number(String(v ?? '').replace(',', '.')) || 0))
 const cat = v => CATS.find(c => norm(c) === norm(v)) || null
 const hoy = () => new Date().toISOString().slice(0, 10)
+const sinAcentos = s => norm(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[.,;:\s]+$/, '').replace(/\s+/g, ' ')
+const unidad = u => sinAcentos(u).replace(/[²³.]/g, '')
+const dec = v => (typeof v === 'number' ? v : Number(String(v ?? '').replace(',', '.')) || 0)
+const guessCat = n => (/mano de obra|oficial|ayudante|peon|jornal|capataz|encargado/i.test(sinAcentos(n)) ? 'Mano de Obra'
+  : /retroexcavadora|hormigonera|compactador|vibrador|alquiler|equipo|maquina|camion|andamio/i.test(sinAcentos(n)) ? 'Maquinarias' : 'Materiales')
 const fecha = v => {
   if (!v) return null
   if (v instanceof Date) return v.toISOString().slice(0, 10)
@@ -63,20 +68,60 @@ export const IMPORTS = {
     }
   },
   apu: {
-    label: 'Análisis APU', file: 'plantilla-apu.xlsx', desc: 'Una fila por insumo de cada rubro. El código de insumo debe existir en el paso 3. Si el rubro ya existe, se reemplaza su composición.',
-    run: async (rows, ctx) => {
-      const porCodigo = Object.fromEntries(ctx.insumos.filter(i => i.code).map(i => [norm(i.code), i.id]))
-      const rubros = {}, faltan = new Set()
-      need(rows.filter(r => r[0] && r[1])).forEach(([code, desc, unit, ind, util, icode, rend]) => {
-        const k = String(code).trim()
-        const R = rubros[k] ||= { code: k, description: txt(desc), unit: txt(unit), indirects_pct: Number(ind) || 0, profit_pct: Number(util) || 0, items: [] }
-        if (!icode) return
-        const id = porCodigo[norm(icode)]
-        if (id) R.items.push({ insumo_id: id, yield: Number(rend) || 0 }); else faltan.add(String(icode).trim())
+    label: 'Análisis APU', file: 'plantilla-apu.xlsx',
+    desc: 'Una fila por insumo de cada rubro. Los insumos se reconocen por código o por nombre; los que no existen se crean. Verás una vista previa antes de guardar.',
+    prepare: async (rows, ctx) => {
+      const todo = need(rows.filter(r => r[1] || r[5]))
+      const porCod = Object.fromEntries(ctx.insumos.filter(i => i.code).map(i => [norm(i.code), i]))
+      const porNom = {}; ctx.insumos.forEach(i => { (porNom[sinAcentos(i.name)] ||= []).push(i) })
+      const maxN = {}, pre = { Materiales: 'MAT', 'Mano de Obra': 'MO', Maquinarias: 'MQ' }
+      ctx.insumos.forEach(i => { const m = String(i.code || '').match(/^([A-Za-z]+)-(\d+)$/); if (m) maxN[m[1].toUpperCase()] = Math.max(maxN[m[1].toUpperCase()] || 0, +m[2]) })
+      const codInsumo = c => { const p = pre[c]; maxN[p] = (maxN[p] || 0) + 1; return p + '-' + String(maxN[p]).padStart(2, '0') }
+      let nApu = Math.max(0, ...ctx.apus.map(a => +(String(a.code || '').match(/^APU-(\d+)$/i)?.[1] || 0)))
+      const rubros = {}, nuevos = {}, avisos = []
+      let vinculados = 0
+      todo.forEach(([code, desc, unit, ind, util, nombre, uins, rend, precio, icode, totalRev]) => {
+        if (!desc) return
+        const k = txt(code) || sinAcentos(desc)
+        const R = rubros[k] ||= { code: txt(code) || 'APU-' + String(++nApu).padStart(2, '0'), description: txt(desc), unit: txt(unit), ind: dec(ind), util: dec(util), items: [], calc: 0, total: 0 }
+        if (totalRev) R.total = entero(totalRev)
+        if (!nombre && !icode) return
+        let match = icode ? porCod[norm(icode)] : null
+        if (icode && !match) avisos.push(`Código de insumo "${icode}" no existe (rubro ${R.description}). Se intenta reconocer "${nombre || ''}" por nombre.`)
+        if (!match && nombre) {
+          const cands = porNom[sinAcentos(nombre)] || []
+          match = cands.find(i => unidad(i.unit) === unidad(uins))
+          if (!match && cands.length) avisos.push(`"${nombre}": en el catálogo está en ${cands[0].unit} y el Excel dice ${uins || '—'}. Se crea uno nuevo en ${uins || '—'}; si es el mismo insumo, indica su código en la columna J.`)
+        }
+        if (!match && !nombre) return
+        const y = dec(rend), item = { yield: y }
+        if (match) { item.id = match.id; vinculados++ } else {
+          const key = sinAcentos(nombre) + '|' + unidad(uins), c = guessCat(nombre)
+          nuevos[key] ||= { code: codInsumo(c), name: txt(nombre), category: c, unit: txt(uins), price_pyg: entero(precio), price_updated: hoy() }
+          item.nuevo = key
+        }
+        R.items.push(item)
+        R.calc += y * (precio ? entero(precio) : Number(match?.price_pyg) || 0)
       })
-      const lista = Object.values(rubros)
-      await ups('sgo_apu', lista)
-      return `${lista.length} rubro(s) importado(s)` + (faltan.size ? ` · Insumos no encontrados (omitidos): ${[...faltan].slice(0, 8).join(', ')}` : '')
+      const lista = Object.values(rubros); let verificados = 0
+      lista.forEach(R => {
+        if (!R.total) return
+        if (Math.abs(R.calc - R.total) > 1) avisos.push(`Rubro "${R.description}": la suma de cantidad × precio da ₲ ${Math.round(R.calc).toLocaleString('es-PY')} y el total indicado es ₲ ${R.total.toLocaleString('es-PY')}. Revisa cantidades o precios.`)
+        else verificados++
+      })
+      const existentes = new Set(ctx.apus.map(a => a.code))
+      const reemplazo = lista.filter(R => existentes.has(R.code)).length
+      const resumen = [`${lista.length} rubro(s)` + (reemplazo ? ` (${reemplazo} ya existe(n) y se reemplazará su composición)` : ''),
+        `${vinculados} insumo(s) reconocido(s) en tu catálogo`, `${Object.keys(nuevos).length} insumo(s) nuevo(s) que se crearán con el precio del Excel`]
+      if (verificados) resumen.push(`${verificados} rubro(s) con el total verificado ✔`)
+      const commit = async () => {
+        const creados = {}, nl = Object.values(nuevos)
+        if (nl.length) { const { data, error } = await supabase.from('sgo_insumos').insert(nl).select('id,code'); fail(error); data.forEach(d => { creados[d.code] = d.id }) }
+        await ups('sgo_apu', lista.map(R => ({ code: R.code, description: R.description, unit: R.unit, indirects_pct: R.ind, profit_pct: R.util,
+          items: R.items.map(it => ({ insumo_id: it.id || creados[nuevos[it.nuevo].code], yield: it.yield })) })))
+        return `${lista.length} rubro(s) importado(s) · ${nl.length} insumo(s) creado(s)`
+      }
+      return { resumen, avisos: avisos.slice(0, 30), commit }
     }
   },
   obras: {
